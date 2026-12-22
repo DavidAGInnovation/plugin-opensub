@@ -28,6 +28,11 @@
     "parcel-optimizer-webview": "git+https://github.com/iina/parcel-optimizer-webview.git",
     "vue": "^3.3.4"
   },
+  "overrides": {
+    "@mischnic/json-sourcemap": {
+      "@lezer/lr": "1.4.13"
+    }
+  },
   "browserslist": "safari >= 9",
   "entry": "src/index.js",
   "targets": {
