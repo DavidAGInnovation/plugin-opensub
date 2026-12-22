@@ -529,13 +529,15 @@ export default {
         this.log(`Logged in as ${client.username}`);
       } catch (err) {
         this.log(`Session error: ${err}`, "error");
-        if (err.code === 401) {
-          this.userInfo = null;
-          this.userPopupShown = false;
-          this.loginError = err.message;
-          this.showModal("login", "Login");
-        }
+        this.handleSessionError(err);
       }
+    },
+    handleSessionError(err) {
+      if (!err.sessionRejected) return;
+      this.userInfo = null;
+      this.userPopupShown = false;
+      this.loginError = err.message;
+      this.showModal("login", "Login");
     },
     async refreshLanguageList() {
       this.log("Getting language list...");
@@ -602,7 +604,15 @@ export default {
         return;
       }
       rpc.$sendOSD("Downloading…");
-      const res = await client.download(fidList);
+      let res;
+      try {
+        res = await client.download(fidList);
+      } catch (err) {
+        this.log(`Download error: ${err}`, "error");
+        rpc.$sendOSD(`Download failed: ${err.message}`);
+        this.handleSessionError(err);
+        return;
+      }
       this.log(
         `Downloaded ${item.attributes.release} (${fidList.length} files)`,
       );

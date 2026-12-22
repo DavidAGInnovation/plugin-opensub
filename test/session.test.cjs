@@ -309,7 +309,7 @@ test("native session clearing disables reloading the old keychain identity", () 
   assert.equal(synced, true);
 });
 
-function loadSidebar(client) {
+function loadSidebar(client, rpc = {}) {
   const script = source("ui/sidebar/app.vue").match(
     /<script>([\s\S]*?)<\/script>/
   )[1];
@@ -320,7 +320,7 @@ function loadSidebar(client) {
       console: silentConsole,
       global: {},
       client,
-      rpc: {},
+      rpc,
       FontAwesomeIcon: {},
       ModalPopup: {},
       SubInfo: {},
@@ -356,7 +356,10 @@ test("sidebar recovers from a rejected cached session with its specific error", 
     ready: Promise.resolve(),
     loggedIn: true,
     getUserInfo: async () => {
-      throw Object.assign(new Error("Invalid token"), { code: 401 });
+      throw Object.assign(new Error("Invalid token"), {
+        code: 401,
+        sessionRejected: true,
+      });
     },
   });
   ctx.userInfo = { username: "old-user" };
@@ -377,4 +380,155 @@ test("a successful retry clears the previous sidebar login error", async () => {
   assert.equal(ctx.loginError, "");
   assert.equal(ctx.errorSavingJWT, true);
   assert.equal(ctx.loggingIn, false);
+});
+
+const quotaMessage =
+  "You have downloaded your allowed 100 subtitles for 24h. Your quota will be renewed in 05 hours.";
+const invalidTokenResponses = [
+  { message: "Invalid token" },
+  { errors: ["invalid token"] },
+  { message: "Not acceptable", errors: ["INVALID TOKEN"] },
+];
+
+test("HTTP 406 invalid-token responses reject newly issued sessions before saving", async () => {
+  for (const data of invalidTokenResponses) {
+    const fixture = loadClient({
+      cached: Promise.resolve({ jwt: "old-token", username: "old-user" }),
+      request: async (req) => {
+        if (req.url.endsWith("/login"))
+          return response({ token: "invalid-token", user: {} });
+        throw failure(406, data);
+      },
+    });
+    await assert.rejects(
+      fixture.client.login("test-user", "test-password"),
+      (err) =>
+        err.code === 406 &&
+        err.sessionRejected === true &&
+        /returned a session token but rejected it/.test(err.message)
+    );
+    assert.equal(fixture.requests.length, 2);
+    assert.equal(fixture.client.loggedIn, false);
+    assert.equal(fixture.client.username, null);
+    assert.equal(fixture.saved.length, 1);
+    assert.equal(fixture.saved[0].token, null);
+  }
+});
+
+test("HTTP 406 invalid-token responses clear cached sessions before downloads", async () => {
+  for (const data of invalidTokenResponses) {
+    const fixture = loadClient({
+      cached: Promise.resolve({ jwt: "expired-token", username: "test-user" }),
+      request: async () => {
+        throw failure(406, data);
+      },
+    });
+    await assert.rejects(
+      fixture.client.download([1]),
+      (err) => err.code === 406 && err.sessionRejected === true
+    );
+    assert.equal(fixture.requests.length, 1);
+    assert.ok(fixture.requests[0].url.endsWith("/infos/user"));
+    assert.equal(fixture.client.loggedIn, false);
+    assert.equal(fixture.client.username, null);
+    assert.equal(fixture.saved.length, 1);
+    assert.equal(fixture.saved[0].token, null);
+    assert.equal(fixture.downloads.length, 0);
+  }
+});
+
+test("HTTP 406 quota and unspecified errors preserve cached sessions", async () => {
+  for (const data of [{ message: quotaMessage }, { errors: [quotaMessage] }, {}]) {
+    const fixture = loadClient({
+      cached: Promise.resolve({ jwt: "cached-token", username: "test-user" }),
+      request: async () => {
+        throw failure(406, data);
+      },
+    });
+    await assert.rejects(
+      fixture.client.getUserInfo(),
+      (err) =>
+        err.code === 406 &&
+        !err.sessionRejected &&
+        (!Object.keys(data).length || err.message.includes(quotaMessage))
+    );
+    assert.equal(fixture.client.loggedIn, true);
+    assert.equal(fixture.client.username, "test-user");
+    assert.equal(fixture.saved.length, 0);
+  }
+});
+
+test("HTTP 406 quota errors during login verification preserve the previous session", async () => {
+  const fixture = loadClient({
+    cached: Promise.resolve({ jwt: "old-token", username: "old-user" }),
+    request: async (req) => {
+      if (req.url.endsWith("/login"))
+        return response({ token: "unverified-token", user: {} });
+      throw failure(406, { errors: [quotaMessage] });
+    },
+  });
+  await assert.rejects(
+    fixture.client.login("test-user", "test-password"),
+    (err) => err.code === 406 && err.message.includes(quotaMessage)
+  );
+  assert.equal(fixture.requests.length, 2);
+  assert.equal(fixture.client.loggedIn, true);
+  assert.equal(fixture.client.username, "old-user");
+  assert.equal(fixture.saved.length, 0);
+});
+
+test("sidebar prompts for re-login only for rejected HTTP 406 cached sessions", async () => {
+  for (const invalid of [true, false]) {
+    const fixture = loadClient({
+      cached: Promise.resolve({ jwt: "cached-token", username: "test-user" }),
+      request: async () => {
+        throw failure(406, { errors: [invalid ? "Invalid token" : quotaMessage] });
+      },
+    });
+    const ctx = loadSidebar(fixture.client);
+    const userInfo = { username: "test-user" };
+    ctx.userInfo = userInfo;
+    await ctx.getUserInfo();
+    assert.equal(ctx.modalShow, invalid);
+    assert.equal(ctx.userInfo, invalid ? null : userInfo);
+    assert.equal(fixture.client.loggedIn, !invalid);
+    if (invalid) {
+      assert.equal(ctx.modalType, "login");
+      assert.match(ctx.loginError, /Invalid token/);
+    }
+  }
+});
+
+test("sidebar handles tokens rejected after download preflight without clearing quota-limited sessions", async () => {
+  for (const invalid of [true, false]) {
+    const fixture = loadClient({
+      cached: Promise.resolve({ jwt: "cached-token", username: "test-user" }),
+      request: async (req) => {
+        if (req.url.endsWith("/infos/user"))
+          return response({ data: { user_id: 1 } });
+        throw failure(406, { message: invalid ? "Invalid token" : quotaMessage });
+      },
+    });
+    const messages = [];
+    const ctx = loadSidebar(fixture.client, {
+      $sendOSD: (message) => messages.push(message),
+    });
+    const userInfo = { username: "test-user" };
+    ctx.userInfo = userInfo;
+    await ctx.download({
+      id: "1",
+      attributes: { release: "Test movie", files: [{ file_id: 1 }] },
+    });
+    assert.equal(fixture.requests.length, 2);
+    assert.equal(fixture.requests[1].headers.Authorization, "Bearer cached-token");
+    assert.equal(fixture.client.loggedIn, !invalid);
+    assert.equal(fixture.saved.length, invalid ? 1 : 0);
+    assert.equal(fixture.downloads.length, 0);
+    assert.equal(ctx.modalShow, invalid);
+    assert.equal(ctx.userInfo, invalid ? null : userInfo);
+    assert.ok(messages.some((message) => message.includes("Download failed")));
+    assert.ok(ctx.logs.some(({ message }) =>
+      message.includes(invalid ? "Invalid token" : quotaMessage)
+    ));
+  }
 });

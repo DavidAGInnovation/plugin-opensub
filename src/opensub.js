@@ -11,9 +11,14 @@ const API_KEY = "02WzVTIcNbbJ0IOQH3vZIATriQj9slZx";
 class RequestError extends Error {}
 
 class ResponseError extends Error {
-  constructor(code, message) {
+  constructor(code, message, sessionRejected = false) {
     super(message);
     this.code = code;
+    // HTTP 406 also covers quota errors, which must keep the session intact.
+    this.sessionRejected =
+      sessionRejected ||
+      code === 401 ||
+      (code === 406 && /\binvalid token\b/i.test(message));
   }
 }
 
@@ -76,18 +81,23 @@ export class API {
           iina.postMessage("error", `Error requesting ${def.url}`);
           iina.postMessage("error", error.response);
           const status = error.response.status;
+          const message = [
+            error.response.data?.message,
+            error.response.data?.errors?.join(". "),
+          ]
+            .filter(Boolean)
+            .join(". ");
           if (status === 401) {
-            const message =
-              error.response.data?.message ||
-              error.response.data?.errors?.join(". ") ||
+            const sessionMessage =
+              message ||
               (path === "/login"
                 ? "Invalid username or password."
                 : "OpenSubtitles rejected this session. Please sign in again.");
-            throw new ResponseError(status, message);
+            throw new ResponseError(status, sessionMessage);
           } else {
             throw new ResponseError(
               status,
-              `Error ${error.response.status}. ${error.response?.data?.message}`,
+              `Error ${status}. ${message || "Request failed."}`,
             );
           }
         } else if (error.request) {
@@ -211,11 +221,12 @@ export class Client {
     try {
       await this.api.infos.user({}, token);
     } catch (error) {
-      if (error instanceof ResponseError && error.code === 401) {
+      if (error instanceof ResponseError && error.sessionRejected) {
         await this.#clearSession();
         throw new ResponseError(
-          401,
+          error.code,
           "OpenSubtitles returned a session token but rejected it. Sign-in could not be completed. Please try again later.",
+          error.sessionRejected,
         );
       }
       throw error;
@@ -296,7 +307,7 @@ export class Client {
     try {
       return await fn();
     } catch (error) {
-      if (error instanceof ResponseError && error.code === 401) {
+      if (error instanceof ResponseError && error.sessionRejected) {
         console.log("Invalid JWT token, clearing it");
         await this.#clearSession();
       }
